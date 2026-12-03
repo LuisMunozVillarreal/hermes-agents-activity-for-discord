@@ -1,0 +1,25 @@
+name: hermes-agents-activity-for-discord
+version: 0.1.0
+description: Read-only activity for Discord threads observed by this profile.
+provides_hooks:
+  - post_gateway_admission
+  - pre_llm_call
+  - on_session_end
+  - subagent_start
+  - subagent_stop
+  - on_human_input_request
+  - on_human_input_resolved
+  - post_compaction
+  - agent_loop_stopped
+  - on_session_finalize
+  - on_session_reset
+  - on_session_delete
+config_schema:
+  token:
+    type: secret
+    env: DISCORD_ACTIVITY_TOKEN
+    description: Dedicated read token for first-message WebSocket authentication.
+  allowed_origins:
+    type: list
+    default: []
+    description: Exact chrome-extension:// origins. No wildcards or trailing slash.
