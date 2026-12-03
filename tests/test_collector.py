@@ -43,6 +43,26 @@ class CollectorTests(unittest.TestCase):
         self.c.child_stop('child', 'grand')
         self.assertEqual(self.c.get_rows(), [])
 
+    def test_reader_aggregates_only_authorized_keys_and_preserves_unknown(self):
+        values = {'route': dict(main=None, workers=2, processes=1),
+                  'second': dict(main=1, workers=0, processes=None), 'denied': None}
+        self.c = Collector(lambda keys: values, authoritative=True)
+        for key in values:
+            self.start(sid=key, key=key)
+        self.c.request('denied', 'private')
+        row, = self.c.get_rows()
+        self.assertEqual(row, dict(guild_id='123', thread_id='456', main=True,
+                                   workers=2, processes=None, needs_input=False))
+        values['second']['main'] = 0
+        self.assertIsNone(self.c.get_rows()[0]['main'])
+        values['route']['main'] = 0
+        values['second']['workers'] = None
+        row, = self.c.get_rows()
+        self.assertIs(row['main'], False)  # current reader beats observed foreground hooks
+        self.assertIsNone(row['workers'])
+        values.clear()
+        self.assertEqual(self.c.get_rows(), [])  # no fallback on refusal or unavailable sample
+
     def test_child_lifecycle_is_not_an_execution_bracket(self):
         self.start()
         self.c.child_start('parent', 'queued-or-finishing')
@@ -115,7 +135,7 @@ class CollectorTests(unittest.TestCase):
 
 class SamplingTests(unittest.TestCase):
     def test_slow_source_does_not_block_reader_or_claim_zero(self):
-        from activity.collector import ProcessSampler
+        from activity.collector import ActivitySampler
         entered = threading.Event()
         release = threading.Event()
 
@@ -125,7 +145,7 @@ class SamplingTests(unittest.TestCase):
             release.wait(3)
             return 0
 
-        sampler = ProcessSampler(read)
+        sampler = ActivitySampler(read)
         try:
             self.assertEqual(sampler.counts({'route'}), {})
             self.assertTrue(entered.wait(1))
@@ -135,9 +155,13 @@ class SamplingTests(unittest.TestCase):
             sampler.close()
 
 
-@unittest.skipUnless(importlib.util.find_spec('hermes_cli'), 'requires Hermes runtime')
 class NativePluginTests(unittest.TestCase):
     def test_discover_register_mount_and_observe_real_process(self):
+        mode = os.environ.get('HERMES_ACTIVITY_TEST_MODE')
+        if mode is not None:
+            self.assertIn(mode, ('reader', 'legacy'))
+        elif not importlib.util.find_spec('hermes_cli'):
+            self.skipTest('requires Hermes runtime')
         # Run core imports under a fresh profile in a subprocess, never the operator's home.
         root = Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as scratch:
@@ -152,88 +176,8 @@ class NativePluginTests(unittest.TestCase):
             env = dict(PATH=os.environ['PATH'], HOME=scratch, HERMES_HOME=str(home), TMPDIR=scratch,
                        PYTHONPATH=os.environ.get('PYTHONPATH', ''), PYTHONDONTWRITEBYTECODE='1',
                        DISCORD_ACTIVITY_TOKEN='fixture-token')
-            result = subprocess.run([sys.executable, '-B', '-c', NATIVE_PROBE], cwd=scratch,
+            result = subprocess.run([sys.executable, '-B', str(root / 'tests/native_fixture.py')], cwd=scratch,
                                     env=env, timeout=45, text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr)
-
-
-NATIVE_PROBE = """
-from pathlib import Path
-from hermes_cli.plugins import PluginManager
-from hermes_cli.plugins_discovery import scan_directory
-from gateway.session_context import set_session_vars, clear_session_vars
-from gateway.platforms.api_server import APIServerAdapter, cors_middleware
-from hermes_constants import get_hermes_home, set_hermes_home_override, reset_hermes_home_override
-# The process tool was split from the registry on newer Hermes revisions.
-from tools.process_registry import process_registry
-from importlib.util import find_spec
-if find_spec('tools.process_manage_tool'):
-    import tools.process_manage_tool
-import asyncio, subprocess, sys
-from aiohttp import web
-from aiohttp.test_utils import TestClient, TestServer
-
-home = get_hermes_home()
-manifest, = scan_directory(home / 'plugins', 'user')
-manager = PluginManager()
-manager._load_plugin(manifest)
-info, = manager.list_plugins()
-assert info['enabled'], info
-(factory, name), = manager.get_platform_handler_factories('api_server')
-path = '/plugins/hermes-agents-activity-for-discord/v1/ws'
-origin = 'chrome-extension://' + 'a' * 32
-app = web.Application(middlewares=[cors_middleware])
-adapter = object.__new__(APIServerAdapter)
-adapter._cors_origins = (origin,)
-app['api_server_adapter'] = adapter
-factory(app, adapter)
-
-def observe(hook, **kw):
-    assert manager.invoke_hook(hook, **kw) == []  # all observers, no directives
-
-source = dict(platform='discord', chat_type='thread', scope_id='123', thread_id='456',
-              session_key='route', session_id='parent')
-tokens = set_session_vars(**source)
-observe('pre_llm_call', platform='discord', session_id='parent', turn_id='one')
-observe('subagent_start', parent_session_id='parent', child_session_id='child')
-observe('on_human_input_request', session_id='child', request_id='ask', session_key='route')
-clear_session_vars(tokens)
-async def run():
-    async with TestClient(TestServer(app, host='127.0.0.1')) as client:
-        async with client.ws_connect(path, origin=origin) as ws:
-            await ws.send_json(dict(v=1, type='auth', token='fixture-token'))
-            async def rows():
-                return (await ws.receive_json(timeout=5))['threads']
-
-            proc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(20)'])
-            try:
-                process_registry.adopt_local(proc, command='fixture', cwd=None, session_key='route',
-                                             owner_task_id='child-task', notify_on_complete=False)
-                current = await rows()
-                while current[0]['processes'] != 1:
-                    current = await rows()
-                assert current == [dict(guild_id='123', thread_id='456', main=True, workers=None,
-                                        processes=1, needs_input=True)], current
-                other = set_hermes_home_override(home / 'profiles' / 'other')
-                try:
-                    observe('on_session_finalize', session_id='parent')
-                    peer = web.Application()
-                    factory(peer, object())
-                    assert not list(peer.router.routes())
-                finally:
-                    reset_hermes_home_override(other)
-                observe('on_session_end', session_id='parent', turn_id='one')
-                observe('on_human_input_resolved', session_id='child', request_id='ask')
-                observe('subagent_stop', parent_session_id='parent', child_session_id='child')
-                assert await rows() == [dict(guild_id='123', thread_id='456', main=False, workers=None,
-                                             processes=1, needs_input=False)]
-            finally:
-                proc.terminate()
-                proc.wait(timeout=5)
-            assert await rows() == []
-
-try:
-    asyncio.run(run())
-finally:
-    manager.unload()
-"""
+            if mode:
+                self.assertIn(f'PASS {mode}:', result.stdout)

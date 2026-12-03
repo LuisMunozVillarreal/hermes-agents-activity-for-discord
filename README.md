@@ -4,9 +4,9 @@ A Hermes gateway plugin and an unpacked Chrome extension show activity beside Di
 
 | Badge | What it tells you |
 | --- | --- |
-| Main | The plugin observed a root turn reach its first model call and has not observed it end. |
-| W ? | Running workers are **unknown**. Child start/stop hooks include queued and finishing children. They establish ownership, not execution state. |
-| P | Number of `running` entries in the last successful background-process list for the thread's observed session keys. It is not an OS-wide process count. |
+| Main | At least one observed route has a running main turn. On older Hermes this is inferred from the first model call and turn-end hooks. |
+| W | Individual live subagents, not delegation batches. Without the Hermes activity reader this is `W ?`, since child hooks include queued and finishing work. |
+| P | Running background processes owned by the conversation. A process can outlive its parent turn. This is not an OS-wide count. |
 | Input | An observed human-input request is still pending. |
 
 `?` is not zero. A missing row means no activity to display from this profile's observations, not proof that the thread is idle. The plugin cannot reconstruct missed hooks after startup. A disconnected extension marks previously known rows `Unavailable` until it receives a replacement snapshot.
@@ -39,9 +39,12 @@ Use Chrome 116+ and a Hermes gateway profile with Discord and the API Server ada
 
 ## Compatibility and tests
 
-The native fixture ran on Hermes `v0.23.1+6456.g5cecb84` (Python 3.14.9, aiohttp 3.14.5). Other releases are not certified. Registration requires `agent.secret_scope.get_secret`, `gateway.session_context.get_session_env`, `hermes_constants.hermes_home_key`, `hermes_cli.plugins.VALID_HOOKS`, and the plugin context's hook, unload, config and `api_server` handler APIs. Missing optional hook pairs produce unknown flags.
+The plugin discovers Discord thread routes and pending input via hooks. For each observed session key it prefers `ctx.session_activity_counts(session_key=key)`. This reads `main` (0 or 1), `workers` and `processes` for the current authorized conversation, including between turns. A `None` field stays unknown. If the route itself returns `None` (unknown, unauthorized or unsupported), it contributes nothing, including hook data. The plugin does not retry that read through a process tool. Snapshots are sampled off the server loop, not an event-by-event history.
 
-Production code uses `gateway.session_context.scoped_session_key` and `ctx.dispatch_tool('process_manage', {'action': 'list'})`, not a direct registry import. Missing, malformed, wrong-session or stale samples yield `P ?`. The native **test** imports `tools.process_registry` to adopt a real child process. On [inspected upstream main](https://github.com/NousResearch/hermes-agent/tree/a789234d31af86de37fed4466cbcc6774ba0415b), that import forwards to `terminal_backends.process_registry`; `tools.process_manage_tool` registers the tool. Source inspection is not a runtime compatibility test. Exact running counts need a separate upstream plugin-readable activity snapshot; this repository does not change Hermes core.
+Two configurations were tested with Python 3.14.9 and aiohttp 3.14.5:
+
+- **Reader:** a local Hermes patch on [base `a789234d31af`](https://github.com/NousResearch/hermes-agent/tree/a789234d31af86de37fed4466cbcc6774ba0415b). The base alone does not contain the reader. The patch is a separate dependency, not part of this app or a claimed released version.
+- **Legacy:** Hermes `v0.23.1+6456.g5cecb84`. Main and input use paired hooks; workers stay unknown. Processes use `gateway.session_context.scoped_session_key` and the public `process_manage list` tool; missing, malformed, cross-session or stale samples are unknown. Neither production path imports a private registry.
 
 From the repository root, using the Hermes Python environment for the native fixture:
 
@@ -52,6 +55,6 @@ python extension/package.py && python extension/tests/artifact.py
 node extension/tests/browser.cjs
 ```
 
-Without Hermes, the Python suite needs aiohttp and skips the native fixture. The browser fixture uses `playwright-core` and its matching Chromium, not a signed-in Discord profile. See [extension setup and test details](extension/README.md).
+For the reader test, use the patched Hermes checkout's Python with its test dependencies installed, set `PYTHONPATH` to that checkout (the fixture uses its gateway test helpers), and set `HERMES_ACTIVITY_TEST_MODE=reader`. Set the mode to `legacy` to require the fallback on an older runtime. The authenticated reader fixture gates two child threads in one batch and keeps a real subprocess alive past the parent turn. Without Hermes or a required mode, the Python suite needs aiohttp and skips the native fixture. The browser fixture uses `playwright-core` and its matching Chromium, not a signed-in Discord profile. See [extension setup and test details](extension/README.md).
 
 [GPL-3.0-only](LICENSE).

@@ -20,7 +20,7 @@ class Owner:
     waiting: set[str] = field(default_factory=set)
 
 
-class ProcessSampler:
+class ActivitySampler:
     """One demand-driven read at a time; the aiohttp publisher never waits for tool I/O."""
     def __init__(self, read):
         self.read = read
@@ -35,7 +35,7 @@ class ProcessSampler:
             if keys and not self.closed and not self.busy and age >= 1:
                 self.busy = True
                 Thread(target=copy_context().run, args=(self._sample, tuple(keys)),
-                       name='discord-activity-process-sample', daemon=True).start()
+                       name='discord-activity-sample', daemon=True).start()
             return dict(self.values) if age < 5 and not self.closed else {}
 
     def _sample(self, keys):
@@ -63,8 +63,9 @@ class ProcessSampler:
 
 
 class Collector:
-    def __init__(self, snapshot, *, main=True, inputs=True):
+    def __init__(self, snapshot, *, authoritative=False, main=True, inputs=True):
         self.snapshot = snapshot
+        self.authoritative = authoritative
         self.main, self.inputs = main, inputs
         self.lock = RLock()
         self.closed = False
@@ -163,30 +164,44 @@ class Collector:
     def get_rows(self):
         with self.lock:
             counts = self.snapshot(set(self.routes))
+            pending = {key for key, waits in self.route_waits.items() if waits}
+            turns, children = set(), set()
+            for owner in self.owners.values():
+                if owner.waiting:
+                    pending.add(owner.key)
+                if owner.parent:
+                    children.add(owner.key)
+                elif owner.turn:
+                    turns.add(owner.key)
+
             groups = {}
             observed_children = set()
             for key, dest in self.routes.items():
-                row = groups.setdefault(dest, dict(guild_id=dest[0], thread_id=dest[1],
-                    main=False, workers=None, processes=0, needs_input=False))
-                row['needs_input'] |= bool(self.route_waits.get(key))
-                count = counts.get(key)
-                if count is None or row['processes'] is None:
-                    row['processes'] = None
+                sample = counts.get(key)
+                if self.authoritative:
+                    # A refused/unknown route grants no read, even of locally observed hooks.
+                    if not isinstance(sample, dict):
+                        continue
+                    main_count = sample.get('main')
+                    main = bool(main_count) if type(main_count) is int and main_count in (0, 1) else None
+                    workers, processes = sample.get('workers'), sample.get('processes')
                 else:
-                    row['processes'] += count
-            for sid, owner in self.owners.items():
-                row = groups[self.routes[owner.key]]
-                row['main'] |= sid == owner.root and bool(owner.turn)
-                # Construction and result collection can bracket queued or finished work.
-                # Keep the thread visible, but reserve workers for an execution-state read.
-                if owner.parent:
-                    observed_children.add(self.routes[owner.key])
-                row['needs_input'] |= bool(owner.waiting)
-            rows = []
-            for dest, row in sorted(groups.items()):
-                for field, known in (('main', self.main), ('needs_input', self.inputs)):
-                    if not known:
+                    main = (key in turns) if self.main else None
+                    workers, processes = None, sample
+                    if key in children:
+                        observed_children.add(dest)
+                row = groups.setdefault(dest, dict(guild_id=dest[0], thread_id=dest[1],
+                    main=False, workers=0, processes=0, needs_input=False))
+                # Any known running main suffices; an idle claim needs every contributing key.
+                if main is True or (row['main'] is not True and main is None):
+                    row['main'] = main
+                for field, value in (('workers', workers), ('processes', processes)):
+                    if type(value) is not int or value < 0 or row[field] is None:
                         row[field] = None
-                if dest in observed_children or any(row[field] != 0 for field in ('main', 'needs_input', 'processes')):
-                    rows.append(row)
-            return rows
+                    else:
+                        row[field] += value
+                row['needs_input'] = (row['needs_input'] or key in pending) if self.inputs else None
+
+            return [row for dest, row in sorted(groups.items()) if dest in observed_children
+                    or (self.authoritative and row['workers'] != 0)
+                    or any(row[k] != 0 for k in ('main', 'processes', 'needs_input'))]

@@ -9,7 +9,7 @@ def register(ctx):
     from hermes_cli.plugins import VALID_HOOKS
     from hermes_constants import hermes_home_key
 
-    from .activity.collector import Collector, ProcessSampler
+    from .activity.collector import Collector, ActivitySampler
 
     home = hermes_home_key()
 
@@ -28,9 +28,13 @@ def register(ctx):
             return None
         return sum(p['status'] == 'running' for p in rows)
 
-    sampler = ProcessSampler(count_processes)
+    reader = getattr(ctx, 'session_activity_counts', None)
+    if callable(reader):
+        sampler = ActivitySampler(lambda key: reader(session_key=key))
+    else:
+        sampler = ActivitySampler(count_processes)
     ctx.on_unload(sampler.close)
-    collector = Collector(sampler.counts,
+    collector = Collector(sampler.counts, authoritative=callable(reader),
         main={'pre_llm_call', 'on_session_end'} <= VALID_HOOKS,
         inputs={'on_human_input_request', 'on_human_input_resolved'} <= VALID_HOOKS)
 
