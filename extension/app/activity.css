@@ -1,0 +1,6 @@
+.thread-activity { display: inline-flex; align-items: center; gap: 2px; margin-inline-start: 4px; pointer-events: none; }
+.thread-activity > span { background: #4b5563; color: white; border-radius: 4px; padding: 0 3px; font: 600 10px/16px system-ui, sans-serif; white-space: nowrap; }
+.thread-activity > [data-kind="main"] { background: #166534; }
+.thread-activity > [data-kind="workers"] { background: #6b21a8; }
+.thread-activity > [data-kind="processes"] { background: #1e40af; }
+.thread-activity > [data-kind="input"] { background: #92400e; }

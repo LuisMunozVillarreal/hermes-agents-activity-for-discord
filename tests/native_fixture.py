@@ -1,0 +1,86 @@
+"""Run only in the disposable profile prepared by test_collector."""
+from hermes_cli.plugins import PluginManager
+from hermes_cli.plugins_discovery import scan_directory
+from gateway.session_context import set_session_vars, clear_session_vars
+from gateway.platforms.api_server import APIServerAdapter, cors_middleware
+from hermes_constants import get_hermes_home, set_hermes_home_override, reset_hermes_home_override
+import asyncio, subprocess, sys
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
+
+home = get_hermes_home()
+manifest, = scan_directory(home / 'plugins', 'user')
+manager = PluginManager()
+manager._load_plugin(manifest)
+info, = manager.list_plugins()
+assert info['enabled'], info
+(factory, name), = manager.get_platform_handler_factories('api_server')
+path = '/plugins/hermes-agents-activity-for-discord/v1/ws'
+origin = 'chrome-extension://' + 'a' * 32
+app = web.Application(middlewares=[cors_middleware])
+adapter = object.__new__(APIServerAdapter)
+adapter._cors_origins = (origin,)
+app['api_server_adapter'] = adapter
+factory(app, adapter)
+
+def observe(hook, **kw):
+    assert manager.invoke_hook(hook, **kw) == []  # all observers, no directives
+
+async def legacy_stream():
+    # The process tool was split from the registry on newer Hermes revisions.
+    from tools.process_registry import process_registry
+    from importlib.util import find_spec
+    if find_spec('tools.process_manage_tool'):
+        import tools.process_manage_tool
+
+    source = dict(platform='discord', chat_type='thread', scope_id='123', thread_id='456',
+                  session_key='route', session_id='parent')
+    tokens = set_session_vars(**source)
+    observe('pre_llm_call', platform='discord', session_id='parent', turn_id='one')
+    observe('subagent_start', parent_session_id='parent', child_session_id='child')
+    observe('on_human_input_request', session_id='child', request_id='ask', session_key='route')
+    clear_session_vars(tokens)
+    async with TestClient(TestServer(app, host='127.0.0.1')) as client:
+        async with client.ws_connect(path, origin=origin) as ws:
+            await ws.send_json(dict(v=1, type='auth', token='fixture-token'))
+            async def rows():
+                return (await ws.receive_json(timeout=5))['threads']
+
+            proc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(20)'])
+            try:
+                process_registry.adopt_local(proc, command='fixture', cwd=None, session_key='route',
+                                             owner_task_id='child-task', notify_on_complete=False)
+                current = await rows()
+                while current[0]['processes'] != 1:
+                    current = await rows()
+                assert current == [dict(guild_id='123', thread_id='456', main=True, workers=None,
+                                        processes=1, needs_input=True)], current
+                other = set_hermes_home_override(home / 'profiles' / 'other')
+                try:
+                    observe('on_session_finalize', session_id='parent')
+                    peer = web.Application()
+                    factory(peer, object())
+                    assert not list(peer.router.routes())
+                finally:
+                    reset_hermes_home_override(other)
+                observe('on_session_end', session_id='parent', turn_id='one')
+                observe('on_human_input_resolved', session_id='child', request_id='ask')
+                observe('subagent_stop', parent_session_id='parent', child_session_id='child')
+                assert await rows() == [dict(guild_id='123', thread_id='456', main=False, workers=None,
+                                             processes=1, needs_input=False)]
+            finally:
+                proc.terminate()
+                proc.wait(timeout=5)
+            assert await rows() == []
+
+try:
+    from hermes_cli.plugins import PluginContext
+    if hasattr(PluginContext, 'session_activity_counts'):
+        from reader_fixture import reader_stream
+        asyncio.run(reader_stream(app, observe, path, origin))
+        print("PASS reader: main/worker/process (1,2,1), (0,1,1), (0,0,1), then idle")
+    else:
+        asyncio.run(legacy_stream())
+        print("PASS legacy: workers unknown, tracked process outlives observed turn")
+finally:
+    manager.unload()
